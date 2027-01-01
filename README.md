@@ -36,5 +36,6 @@ Supports both private and group chats.
 
 # Extra Features
 - **systemd service**: Starts `gate_bot.py` automatically on boot and restarts it on failure
+- **Reboot reason detection**: Telegram startup notifications report why the Pi restarted (auto-update, manual Telegram/SSH reboot, power loss, crash, or service-only restart)
 - **Tailscale**: Secure remote SSH and VNC access to the Raspberry Pi from anywhere without opening router ports
 - **Daily auto-update cronjob**: Runs every day at `04:00` to check for system updates, install them automatically, and reboot if required

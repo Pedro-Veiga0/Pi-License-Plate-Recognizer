@@ -1,4 +1,5 @@
 .env
+.reboot_reason
 *.bak
 __pycache__/
 *.pyc

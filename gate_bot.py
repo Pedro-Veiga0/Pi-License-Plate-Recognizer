@@ -122,6 +122,10 @@ IDLE_FALLBACK_SECONDS = 2.0  # still run 1 check every 2s when idle
 FRAME_STALE_SECONDS = 3.0    # ignore frames older than this
 RECONNECT_DELAY = 5.0
 
+# Reboot reason detection
+REBOOT_REASON_FILE = Path(__file__).resolve().parent / ".reboot_reason"
+REBOOT_UPTIME_THRESHOLD_SECONDS = 180.0
+
 
 # ============================================================
 # RUNTIME STATE
@@ -462,11 +466,119 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(pi_status())
 
 
+def _format_uptime(seconds: float) -> str:
+    total = int(seconds)
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, _ = divmod(rem, 60)
+    parts = []
+    if days:
+        parts.append(f"{days}d")
+    if hours:
+        parts.append(f"{hours}h")
+    parts.append(f"{minutes}m")
+    return " ".join(parts)
+
+
+def write_reboot_reason(reason: str) -> None:
+    try:
+        REBOOT_REASON_FILE.write_text(reason.strip() + "\n", encoding="utf-8")
+    except Exception:
+        logging.exception("Failed to write reboot reason marker")
+
+
+def detect_startup_reason() -> tuple[str, str]:
+    """
+    Distinguish a real Pi reboot (and its cause) from a service-only restart.
+    Returns (headline, reason_text).
+    """
+    try:
+        uptime_s = float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
+    except Exception:
+        uptime_s = 0.0
+
+    # Consume any planned reboot marker written before shutdown
+    marker_reason = None
+    if REBOOT_REASON_FILE.is_file():
+        try:
+            text = REBOOT_REASON_FILE.read_text(encoding="utf-8").strip()
+            if text:
+                marker_reason = text
+        except Exception:
+            logging.exception("Failed to read reboot reason marker")
+        finally:
+            try:
+                REBOOT_REASON_FILE.unlink(missing_ok=True)
+            except Exception:
+                logging.exception("Failed to remove reboot reason marker")
+
+    if uptime_s >= REBOOT_UPTIME_THRESHOLD_SECONDS:
+        return (
+            "Gate Bot service restarted",
+            f"🔁 Service restart only (Pi did not reboot; uptime {_format_uptime(uptime_s)})",
+        )
+
+    if marker_reason:
+        return ("Raspberry Pi rebooted", marker_reason)
+
+    # Inspect previous boot's final logs via persistent journalctl
+    try:
+        proc = subprocess.run(
+            ["journalctl", "-b", "-1", "-n", "40", "--no-pager"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        tail = proc.stdout if proc.returncode == 0 else ""
+        lower = tail.lower()
+
+        if "kernel panic" in lower or ("watchdog" in lower and "reset" in lower):
+            return ("Raspberry Pi rebooted", "💥 Kernel panic or watchdog reset")
+
+        clean_markers = (
+            "journal stopped",
+            "reached target reboot",
+            "reached target shutdown",
+            "reached target power-off",
+            "shutting down",
+            "systemd-shutdown",
+        )
+        if any(m in lower for m in clean_markers):
+            return ("Raspberry Pi rebooted", "🖥️ Manual reboot or shutdown (SSH / desktop)")
+
+        if tail.strip():
+            return ("Raspberry Pi rebooted", "⚡ Unexpected power loss / electricity shutdown")
+    except Exception:
+        logging.exception("Failed to inspect journalctl for reboot reason")
+
+    # Fallback: check wtmp shutdown/crash records via `last -x`
+    try:
+        proc = subprocess.run(
+            ["last", "-x", "-n", "4", "reboot", "shutdown"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+        if len(lines) >= 2:
+            if lines[1].startswith("shutdown"):
+                return ("Raspberry Pi rebooted", "🖥️ Manual reboot or shutdown (SSH / desktop)")
+            if "crash" in lines[1].lower():
+                return ("Raspberry Pi rebooted", "⚡ Unexpected power loss / electricity shutdown")
+    except Exception:
+        logging.exception("Failed to inspect last -x for reboot reason")
+
+    return ("Raspberry Pi rebooted", "❓ Unknown reboot reason")
+
+
 async def reboot_pi(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authorized(update):
         return
     await update.message.reply_text("🔃 Rebooting Raspberry Pi...")
     logging.warning("Raspberry Pi reboot requested from Telegram")
+    write_reboot_reason("👤 Manual reboot via Telegram")
     await asyncio.sleep(1)
     subprocess.run(["sudo", "reboot"], check=False)
 
@@ -692,9 +804,12 @@ def main():
             daemon=True,
         ).start()
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        headline, reason = detect_startup_reason()
+        logging.info(f"Startup classification: {headline} | {reason}")
         await send_message(
             application,
-            f"ℹ️ Raspberry Pi Gate Bot restarted at {timestamp}\n"
+            f"ℹ️ {headline} at {timestamp}\n"
+            f"Reason: {reason}\n"
             f"Detector: {DETECTOR_BACKEND} | OCR: {OCR_MODEL}",
         )
 
