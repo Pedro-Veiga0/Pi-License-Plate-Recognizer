@@ -1,0 +1,6 @@
+.env
+*.bak
+__pycache__/
+*.pyc
+error.txt*
+log.txt*
